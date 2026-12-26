@@ -131,7 +131,7 @@ class ActorFetcher
         $body = Utils::streamFor('');
         $size = 0;
 
-        return (new Client(['handler' => $this->handler]))->request($method, $url, $options + [
+        return (new Client(['handler' => $this->handler]))->request($method, $url, $options + [ // standards-ok: the client must use this handler, or the connection isn't tied to the checked address
             'http_errors' => false,
             // The guard checked THIS host only; a redirect could point anywhere
             // (loopback, metadata), so redirects are never followed.
