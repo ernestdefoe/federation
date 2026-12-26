@@ -5,7 +5,11 @@ namespace ErnestDefoe\Federation\Service;
 use ErnestDefoe\Federation\Federation;
 use Flarum\User\User;
 use GuzzleHttp\Client;
+use GuzzleHttp\Handler\CurlHandler;
+use GuzzleHttp\Psr7\FnStream;
+use GuzzleHttp\Psr7\Utils;
 use Illuminate\Contracts\Cache\Repository as Cache;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -20,13 +24,21 @@ class ActorFetcher
     /** Largest actor document accepted; real ones are a few KB. */
     private const MAX_DOCUMENT = 1048576; // 1 MB
 
+    /** @var callable */
+    private $handler;
+
+    /**
+     * cURL by name: Guzzle's own choice can be PHP's streams, which look the
+     * host up again instead of using the address that was checked.
+     */
     public function __construct(
         protected HttpSigner $signer,
         protected UrlGuard $guard,
         protected Cache $cache,
         protected LoggerInterface $log,
-        protected Client $http,
+        ?callable $handler = null,
     ) {
+        $this->handler = $handler ?? new CurlHandler();
     }
 
     /** Fetch (and cache) a remote actor document. Accepts an actor or key URL. */
@@ -52,21 +64,11 @@ class ActorFetcher
         try {
             $headers = $this->signer->signHeaders(null, 'get', $url);
             $headers['Accept'] = Federation::CTYPE;
-            $res = $this->http->get($url, [
-                'timeout' => 8,
-                'headers' => $headers,
-                'http_errors' => false,
-                // The guard checked THIS host only; a redirect could point anywhere
-                // (loopback, metadata), so redirects are never followed.
-                'allow_redirects' => false,
-                'stream' => true, // read at most MAX_DOCUMENT bytes, below
-            ] + $this->pinOption($url, $pin));
+            $res = $this->request('GET', $url, $pin, ['timeout' => 8, 'headers' => $headers]);
             if ($res->getStatusCode() >= 200 && $res->getStatusCode() < 300) {
-                $raw = $this->readCapped($res->getBody());
-                $decoded = $raw === null ? null : json_decode($raw, true);
+                $decoded = json_decode((string) $res->getBody(), true);
                 $data = is_array($decoded) ? $decoded : null;
             }
-            $res->getBody()->close();
         } catch (\Throwable $e) {
             $this->log->debug('[federation] fetchActor failed: '.$e->getMessage());
         }
@@ -90,57 +92,68 @@ class ActorFetcher
             return 0;
         }
 
+        $status = 0;
+
         try {
             $body = json_encode($activity, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
             $headers = $this->signer->signHeaders($signer, 'post', $inbox, $body);
-            $res = $this->http->post($inbox, [
+            $this->request('POST', $inbox, $pin, [
                 'timeout' => 12,
                 'headers' => $headers,
                 'body' => $body,
-                'http_errors' => false,
-                'allow_redirects' => false, // see fetchActor()
-                'stream' => true, // the reply body is never read, so never buffered
-            ] + $this->pinOption($inbox, $pin));
-            $status = $res->getStatusCode();
-            $res->getBody()->close();
-
-            return $status;
+                // Only the status matters: it counts even when the reply goes on
+                // for longer than is taken of it.
+                'on_headers' => function (ResponseInterface $reply) use (&$status) {
+                    $status = $reply->getStatusCode();
+                },
+            ]);
         } catch (\Throwable $e) {
-            $this->log->debug('[federation] delivery failed to '.$inbox.': '.$e->getMessage());
-
-            return 0;
+            if ($status === 0) {
+                $this->log->debug('[federation] delivery failed to '.$inbox.': '.$e->getMessage());
+            }
         }
+
+        return $status;
     }
 
     /**
-     * The body, or null when it is larger than MAX_DOCUMENT. Read in pieces from
-     * the stream so a hostile server cannot push hundreds of MB into a worker.
+     * One request to a host the guard has checked, over a connection to the
+     * address it found ('' = the dev override: no address).
+     *
+     * @param array<string, mixed> $options
      */
-    private function readCapped(\Psr\Http\Message\StreamInterface $body): ?string
+    private function request(string $method, string $url, string $pin, array $options): ResponseInterface
     {
-        $buf = '';
-        while (! $body->eof()) {
-            $chunk = $body->read(65536);
-            if ($chunk === '') {
-                break;
-            }
-            $buf .= $chunk;
-            if (strlen($buf) > self::MAX_DOCUMENT) {
-                return null;
-            }
+        if (! function_exists('curl_init')) {
+            throw new \RuntimeException('Federation needs PHP\'s cURL extension');
         }
 
-        return $buf;
+        $body = Utils::streamFor('');
+        $size = 0;
+
+        return (new Client(['handler' => $this->handler]))->request($method, $url, $options + [
+            'http_errors' => false,
+            // The guard checked THIS host only; a redirect could point anywhere
+            // (loopback, metadata), so redirects are never followed.
+            'allow_redirects' => false,
+            // A proxy would look the host up again.
+            'proxy' => '',
+            'sink' => FnStream::decorate($body, [
+                // Taking less than it was given makes cURL hang up, so a hostile
+                // server cannot push hundreds of MB into a worker.
+                'write' => function (string $part) use ($body, &$size): int {
+                    $size += strlen($part);
+
+                    return $size > self::MAX_DOCUMENT ? 0 : $body->write($part);
+                },
+            ]),
+        ] + $this->pinOption($url, $pin));
     }
 
-    /**
-     * curl request option pinning $url's host to the pre-validated IP. Empty when
-     * pinning is disabled (dev override) or curl isn't available — the UrlGuard
-     * check still ran, so only the (rare) curl-less rebinding edge is uncovered.
-     */
+    /** cURL's option that ties the host to the address that was checked. */
     private function pinOption(string $url, string $pin): array
     {
-        if ($pin === '' || ! defined('CURLOPT_RESOLVE')) {
+        if ($pin === '') {
             return [];
         }
         $parts = parse_url($url);
